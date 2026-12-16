@@ -4,7 +4,7 @@ declare(strict_types=1);
 /*
  * 	This File is part of Toteph42 FilesyncBundle
  *
- *	@copyright	(c) 2024 Florian Daeumling, Germany. All right reserved
+ *	@copyright	(c) Florian Daeumling, Germany. All right reserved
  * 	@license 	https://www.gnu.org/licenses/gpl-3.0.en.html
  */
 
@@ -137,15 +137,35 @@ class FilesyncCommand extends Command
 	   	$all_files = [];
 
     	// get list of all files
-    	foreach ($changeSet->getItemsToCreate()+$changeSet->getItemsToUpdate() as $item)
+    	foreach ($changeSet->getItemsToCreate() + $changeSet->getItemsToUpdate() as $item)
 			$all_files[] = substr(strpos(get_class($item), 'ItemToCreate') ? $item->getPath() : $item->getExistingPath(), 6);
 
+		sort($all_files);
+
        	// sort out user files
-        $usr_files = [];
-	   	$users = MemberModel::findAll();
+        $ufiles = [];
+        $forms  = [];
+	   	$users  = MemberModel::findAll();
+
 	   	foreach ($users as $usr)
 	   	{
-	   		$usr_files[$usr->id] = [];
+	   		$msg = '+++ User "'.$usr->firstname.' '.$usr->lastname.'" ';
+
+	   		// disabled?
+	   		if ($usr->disable)
+	   		{
+   				if (self::_dbg)
+    				$output->writeln($msg.'disabled - skipping');
+	   			continue;
+	   		}
+
+	   		// file synchronization disabled
+			if (!$usr->filesync)
+			{
+ 	 			if (self::_dbg)
+ 					$output->writeln($msg.'excluded from notification - skipping');
+				continue;
+			}
 
 	   		// home directory set?
 			if ($usr->homeDir && ($obj = FilesModel::findByUuid($usr->homeDir)))
@@ -155,33 +175,43 @@ class FilesyncCommand extends Command
 					$path = substr($obj->path, 6);
 					if (str_contains($file, $path) !== false)
 					{
-						$usr_files[$usr->id][] = $file;
+				   		if (!isset($ufiles[$usr->id]))
+				   			$ufiles[$usr->id] = [];
+
+						$ufiles[$usr->id][] = $file;
 						unset($all_files[$k]);
 					}
 				}
+			} elseif (self::_dbg)
+			{
+				$output->writeln($msg.'has no home directory - skipping');
+				continue;
 			}
 	   	}
 
 	   	// sort out group files
-    	$grp_files = [];
+	   	$gfiles = [];
     	foreach (MemberGroupModel::findAll() as $item)
     	{
-	   		$grp_files[$item->id] = [];
-
- 			// try to find form for group
-    		if (!($form = FormModel::findByTitle($item->name)) || $form->format != 'email')
-   				continue;
-			$grp_files[$item->id]['form'] = $form;
-
+			$name = substr($item->name, 0, 4) == 'WEG ' ? substr($item->name, 4) : $item->name;
   			foreach ($all_files as $k => $file)
 			{
-				if (str_contains($file, $item->name))
+				if (str_contains($file, $name))
 				{
-					$grp_files[$item->id][] = substr($file, strlen($item->name) + 1);
+					$gfiles[$item->id][] = substr($file, strlen($name) + 1);
 					unset($all_files[$k]);
 				}
 			}
-    	}
+
+ 			// try to find form for group
+    		if (!($form = FormModel::findByTitle($item->name)) || $form->format != 'email')
+    		{
+    			if (self::_dbg)
+    				$output->writeln('+++ No E-Mail form found for group "'.$item->name.'" - skipping');
+   				continue;
+    		}
+    		$forms[$item->id] = $form;
+	   	}
 
 		// get transport
 		$transport = Transport::fromDsn($_SERVER['MAILER_DSN']);
@@ -190,64 +220,48 @@ class FilesyncCommand extends Command
 		// notify user
 	   	foreach ($users as $usr)
 	   	{
-	   		// disabled?
-	   		if ($usr->disable)
-	   			continue;
+	   		$msg = 'Checking "'.$usr->firstname.' '.$usr->lastname.'"';
 
-	   		// file synchronization disabled
-			if (!$usr->filesync)
-			{
-				$output->writeln('+++ User "'.$usr->firstname.' '.$usr->lastname.'" excluded from notification');
+			//  no groups, no mail
+			if (is_null($usr->groups))
 				continue;
-			}
 
-			// collect files
-			$files = $usr_files[$usr->id];
-			if (!is_null($usr->groups))
+			if ($usr->disable || !$usr->filesync)
+				continue;
+
+			$files = isset($ufiles[$usr->id]) ? $ufiles[$usr->id] : [];
+
+			foreach (unserialize($usr->groups) as $grp)
 			{
-				foreach (unserialize($usr->groups) as $grp)
+				if (!isset($gfiles[$grp]) || !isset($forms[$grp]))
+					continue;
+
+			    // send email
+			   	$email = new Email();
+			   	$email->subject($forms[$grp]->subject);
+		   		$email->from($forms[$grp]->recipient);
+
+		   		$txt = '';
+				foreach (FormFieldModel::findByPId($forms[$grp]->id) as $field)
 				{
-					foreach ($grp_files[$grp] as $k => $file)
-					{
-						if (is_numeric($k))
-						{
-							if (!($p = strrpos($file, '/')))
-								continue;
-
-							if (strpos(substr($file, $p + 1), '.'))
-								$files[] = $file;
-						}
-					}
-
-					// any file found?
-					if (!count($files) || !isset($grp_files[$grp]['form']))
-						continue;
-
-		    		// send email
-		   			$email = new Email();
-		   			$email->subject($grp_files[$grp]['form']->subject);
-		   			$email->from($grp_files[$grp]['form']->recipient);
-		   			$txt   = '';
-					foreach (FormFieldModel::findByPId($grp_files[$grp]['form']->id) as $field)
-					{
-						if ($field->type == 'explanation')
-							$txt = $field->text;
-					}
-					$email->html(str_replace('[[files]]', implode('<br>', $files), $txt));
-					$name = $usr->firstname.' '.$usr->lastname.' <'.$usr->email.'>';
-
-					$email->to($name);
-					$output->writeln('E-Mail notification send to "'.$name.'"');
-					if (!$this->_dbg)
-						$mailer->send($email);
-					else
-						foreach ($files as $file)
-							$output->writeln($file);
+					if ($field->type == 'explanation')
+						$txt = $field->text;
 				}
+
+				if (isset($gfiles[$grp]))
+					$files += $gfiles[$grp];
+
+				$email->html(str_replace('[[files]]', implode('<br>', $files), $txt));
+				$name = $usr->firstname.' '.$usr->lastname.' <'.$usr->email.'>';
+
+				$email->to($name);
+				if (!self::_dbg)
+					$mailer->send($email);
+				else
+					foreach ($files as $file)
+						$output->writeln('Changed file for user "'.$name.'": '.$file);
 			}
-	   	}
-	   	if ($this->_dbg)
-	   		exit();
+		}
     }
 
 }
