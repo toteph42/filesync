@@ -14,4 +14,9 @@ use Symfony\Component\HttpKernel\Bundle\Bundle;
 
 class FilesyncBundle extends Bundle
 {
+    // bundle root is one level above src/, so Contao finds the contao/ folder
+    public function getPath(): string
+    {
+        return \dirname(__DIR__);
+    }
 }

@@ -23,8 +23,7 @@ use Symfony\Component\Console\Input\InputInterface;
 use Symfony\Component\Console\Output\OutputInterface;
 use Symfony\Component\Console\Style\SymfonyStyle;
 
-use Symfony\Component\Mailer\Transport;
-use Symfony\Component\Mailer\Mailer;
+use Symfony\Component\Mailer\MailerInterface;
 use Symfony\Component\Mime\Email;
 use Contao\FilesModel;
 use Contao\MemberGroupModel;
@@ -43,7 +42,8 @@ class FilesyncCommand extends Command
 
     public function __construct(
     		private readonly DbafsManager $dbafsManager,
-    		private readonly ContaoFramework $framework)
+    		private readonly ContaoFramework $framework,
+    		private readonly MailerInterface $mailer)
     {
     	parent::__construct();
     }
@@ -137,13 +137,14 @@ class FilesyncCommand extends Command
 	   	$all_files = [];
 
     	// get list of all files
-    	foreach ($changeSet->getItemsToCreate() + $changeSet->getItemsToUpdate() as $item)
+    	foreach (array_merge($changeSet->getItemsToCreate(), $changeSet->getItemsToUpdate()) as $item)
 			$all_files[] = substr(strpos(get_class($item), 'ItemToCreate') ? $item->getPath() : $item->getExistingPath(), 6);
 
 		sort($all_files);
 
        	// sort out user files
         $ufiles = [];
+        $home_files = [];
         $forms  = [];
 	   	$users  = MemberModel::findAll();
 
@@ -173,13 +174,13 @@ class FilesyncCommand extends Command
 				foreach ($all_files as $k => $file)
 				{
 					$path = substr($obj->path, 6);
-					if (str_contains($file, $path) !== false)
+					if (str_starts_with($file, $path.'/'))
 					{
 				   		if (!isset($ufiles[$usr->id]))
 				   			$ufiles[$usr->id] = [];
 
 						$ufiles[$usr->id][] = $file;
-						unset($all_files[$k]);
+						$home_files[$k] = true;
 					}
 				}
 			} elseif (self::_dbg)
@@ -189,6 +190,8 @@ class FilesyncCommand extends Command
 			}
 	   	}
 
+	   	$all_files = array_diff_key($all_files, $home_files);
+
 	   	// sort out group files
 	   	$gfiles = [];
     	foreach (MemberGroupModel::findAll() as $item)
@@ -196,7 +199,7 @@ class FilesyncCommand extends Command
 			$name = substr($item->name, 0, 4) == 'WEG ' ? substr($item->name, 4) : $item->name;
   			foreach ($all_files as $k => $file)
 			{
-				if (str_contains($file, $name))
+				if (str_starts_with($file, $name.'/'))
 				{
 					$gfiles[$item->id][] = substr($file, strlen($name) + 1);
 					unset($all_files[$k]);
@@ -213,10 +216,6 @@ class FilesyncCommand extends Command
     		$forms[$item->id] = $form;
 	   	}
 
-		// get transport
-		$transport = Transport::fromDsn($_SERVER['MAILER_DSN']);
-		$mailer = new Mailer($transport);
-
 		// notify user
 	   	foreach ($users as $usr)
 	   	{
@@ -231,12 +230,17 @@ class FilesyncCommand extends Command
 
 			$files = isset($ufiles[$usr->id]) ? $ufiles[$usr->id] : [];
 
-			foreach (unserialize($usr->groups) as $grp)
-			{
-				if (!isset($gfiles[$grp]) || !isset($forms[$grp]))
-					continue;
+			// groups with changed files and an e-mail form
+			$groups = unserialize($usr->groups) ?: [];
+			$notify = array_filter($groups, static fn ($grp) => isset($gfiles[$grp], $forms[$grp]));
 
-			    // send email
+			// only the home directory changed: use the first e-mail form of the user's groups
+			if (!$notify && $files)
+				$notify = array_slice(array_filter($groups, static fn ($grp) => isset($forms[$grp])), 0, 1);
+
+			foreach ($notify as $grp)
+			{
+			    // crea<te email
 			   	$email = new Email();
 			   	$email->subject($forms[$grp]->subject);
 		   		$email->from($forms[$grp]->recipient);
@@ -248,17 +252,17 @@ class FilesyncCommand extends Command
 						$txt = $field->text;
 				}
 
-				if (isset($gfiles[$grp]))
-					$files += $gfiles[$grp];
+				// build a fresh list for every group
+				$list = array_merge($files, $gfiles[$grp] ?? []);
 
-				$email->html(str_replace('[[files]]', implode('<br>', $files), $txt));
+				$email->html(str_replace('[[files]]', implode('<br>', $list), $txt));
 				$name = $usr->firstname.' '.$usr->lastname.' <'.$usr->email.'>';
 
 				$email->to($name);
 				if (!self::_dbg)
-					$mailer->send($email);
+					$this->mailer->send($email);
 				else
-					foreach ($files as $file)
+					foreach ($list as $file)
 						$output->writeln('Changed file for user "'.$name.'": '.$file);
 			}
 		}
